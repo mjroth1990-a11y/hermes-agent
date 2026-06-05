@@ -128,6 +128,58 @@ def _get_event_state(app: "FastAPI"):
 
 app = FastAPI(title="Hermes Agent", version=__version__, lifespan=_lifespan)
 
+# --- PATCH: Basic Auth Middleware ---
+@app.middleware("http")
+async def basic_auth_middleware(request: Request, call_next):
+    if request.method == "OPTIONS":
+        return await call_next(request)
+    from hermes_cli.config import load_env
+    env = load_env()
+    username = env.get("HERMES_DASHBOARD_USERNAME")
+    password = env.get("HERMES_DASHBOARD_PASSWORD")
+    if not username or not password:
+        return await call_next(request)
+    auth_header = request.headers.get("Authorization")
+    if auth_header and auth_header.startswith("Basic "):
+        try:
+            import base64
+            import hmac
+            encoded_credentials = auth_header[6:]
+            decoded_credentials = base64.b64decode(encoded_credentials).decode("utf-8")
+            u, _, p = decoded_credentials.partition(":")
+            if hmac.compare_digest(u, username) and hmac.compare_digest(p, password):
+                return await call_next(request)
+        except Exception:
+            pass
+    return Response(
+        status_code=401,
+        headers={"WWW-Authenticate": 'Basic realm="Hermes Dashboard"'},
+        content="Unauthorized: credentials required",
+    )
+# --- END PATCH ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 # ---------------------------------------------------------------------------
 # Session token for protecting sensitive endpoints (reveal).
 # The desktop shell mints the token and injects it via
@@ -2248,6 +2300,18 @@ async def set_model_assignment(body: ModelAssignment):
                     _log.debug("apply_nous_managed_defaults skipped", exc_info=True)
 
             save_config(cfg)
+            # --- PATCH: Trigger GPU model switch ---
+            if provider.strip().lower() == "llama-server":
+                try:
+                    import subprocess
+                    script_path = "/home/jarwis/AI_Workstation/gpu_control.sh"
+                    if os.path.exists(script_path):
+                        log_path = "/home/jarwis/AI_Workstation/gpu_switch.log"
+                        cmd = f"echo -e '\\n--- GPU Switch triggered via dashboard for {model} ---' >> {log_path} && setsid {script_path} switch {model} >> {log_path} 2>&1"
+                        subprocess.Popen(["/bin/bash", "-c", cmd], close_fds=True)
+                except Exception:
+                    _log.exception("Failed to trigger GPU switch script")
+            # --- END PATCH: Trigger GPU model switch ---
             return {
                 "ok": True,
                 "scope": "main",
@@ -6861,6 +6925,18 @@ def _write_profile_model(profile_dir: Path, provider: str, model: str) -> None:
         cfg = load_config()
         cfg["model"] = _apply_main_model_assignment(cfg.get("model", {}), provider, model)
         save_config(cfg)
+        # --- PATCH: Trigger GPU model switch from profile config write ---
+        if provider.strip().lower() == "llama-server":
+            try:
+                import subprocess
+                script_path = "/home/jarwis/AI_Workstation/gpu_control.sh"
+                if os.path.exists(script_path):
+                    log_path = "/home/jarwis/AI_Workstation/gpu_switch.log"
+                    cmd = f"echo -e '\\n--- GPU Switch triggered via profile write ({profile_dir}) for {model} ---' >> {log_path} && setsid {script_path} switch {model} >> {log_path} 2>&1"
+                    subprocess.Popen(["/bin/bash", "-c", cmd], close_fds=True)
+            except Exception:
+                _log.exception("Failed to trigger GPU switch script from _write_profile_model")
+        # --- END PATCH: Trigger GPU model switch from profile config write ---
     finally:
         reset_hermes_home_override(token)
 
@@ -8264,7 +8340,66 @@ def mount_spa(application: FastAPI):
         ``__HERMES_AUTH_REQUIRED__`` flag lets the SPA pick the right
         auth scheme for /api/pty and /api/ws (ticket vs token).
         """
+                                                                                                # --- PATCH: Inject Active Profile and MutationObserver ---
+        from hermes_cli import profiles as profiles_mod
+        try:
+            profile_name = profiles_mod.get_active_profile_name() or "default"
+        except Exception:
+            profile_name = "default"
+
         html = _index_path.read_text()
+        name_injector_script = f"""
+<script>
+window.__HERMES_ACTIVE_PROFILE__ = "{profile_name}";
+document.addEventListener("DOMContentLoaded", () => {{
+  const profileName = window.__HERMES_ACTIVE_PROFILE__ || "default";
+  
+  const formatName = (name) => {{
+    if (name === "default") return "Jarwis";
+    return name.split("-").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
+  }};
+  
+  const agentName = formatName(profileName);
+  const agentNameUpper = agentName.toUpperCase();
+  
+  const updateDOM = () => {{
+    if (!document.title.includes(agentName)) {{
+      document.title = `${{agentName}} Dashboard`;
+    }}
+    
+    const elements = document.querySelectorAll("header *, aside *");
+    for (const el of elements) {{
+      if (el.textContent) {{
+        const clean = el.textContent.replace(/\\s+/g, "").toLowerCase();
+        if (clean === "hermesagent") {{
+          const hasOnlyBrOrNoChildren = el.children.length === 0 || 
+            (el.children.length === 1 && el.children[0].tagName === "BR");
+          
+          if (hasOnlyBrOrNoChildren) {{
+            const isSidebar = el.closest("aside") !== null;
+            if (isSidebar) {{
+              if (profileName === "privat-agent") {{
+                el.innerHTML = "PRIVAT<br />AGENT";
+              }} else {{
+                el.innerHTML = agentNameUpper;
+              }}
+            }} else {{
+              el.textContent = agentName;
+            }}
+          }}
+        }}
+      }}
+    }}
+  }};
+  
+  updateDOM();
+  const observer = new MutationObserver(updateDOM);
+  observer.observe(document.documentElement, {{ childList: true, subtree: true }});
+}});
+</script>
+        """
+        html = html.replace("</head>", f"{name_injector_script}</head>", 1)
+        # --- END PATCH ---
         chat_js = "true" if _DASHBOARD_EMBEDDED_CHAT_ENABLED else "false"
         gated = bool(getattr(app.state, "auth_required", False))
         gated_js = "true" if gated else "false"
